@@ -104,11 +104,61 @@ def session_value(binary):
     return None
 
 
+def label(row):
+    # Only title metadata from parsed content records. Never include raw log lines.
+    value = row.get('title')
+    if not isinstance(value, str) or re.search(r'@|https?://|token|cookie|bearer|[A-Za-z0-9_-]{40}', value, re.I):
+        return None
+    return ' '.join(value.split())[:120]
+
+
+def inventory_stats(pool):
+    hints = [r for r in pool if re.search(r'\b(movies?|films?|ova|oad|ona)\b',label(r) or '',re.I)]
+    counts = [metadata(r).get('season_count') for r in pool]
+    return dict(title_hint_count=len(hints),
+                examples=[dict(id=r['id'],title=label(r)) for r in hints[:20]],
+                series_with_season_count=sum(type(n) is int for n in counts),
+                reported_season_sum=sum(n for n in counts if type(n) is int),
+                season_count_is_estimate=True)
+
+
+def compare_seasons(sample, batches):
+    seen = set()
+    for key in ('id','version_guid','media_guid'):
+        seen.clear()
+        repeated = set()
+        for batch in batches:
+            if key == 'id':
+                current = {e['id'] for e in batch}
+            else:
+                field = 'guid' if key == 'version_guid' else key
+                current = {v[field] for e in batch for v in records(metadata(e).get('versions'))
+                           if isinstance(v.get(field),str) and v[field]}
+            repeated.update(current & seen)
+            seen.update(current)
+        sample[key+'_across_seasons'] = dict(distinct=len(seen), shared=len(repeated))
+
+
+def episode_hints(eps):
+    hints = []
+    for row in eps:
+        m = metadata(row)
+        duration = m.get('duration_ms')
+        long_form = type(duration) is int and duration >= 3600000
+        if long_form or SPECIAL.search(label(row) or '') or m.get('episode_number') is None or m.get('is_movie') or m.get('is_special'):
+            hints.append(dict(id=row['id'],title=label(row),long_form=long_form,
+                              movie_flag=m.get('is_movie') is True,
+                              special_flag=m.get('is_special') is True,
+                              missing_number=m.get('episode_number') is None))
+    return hints[:10]
+
+
 class Stop(Exception):
     pass
 
 
 def run(binary, report):
+    report['probe_revision'] = 2
     token = os.environ.pop('CR_ETP_RT', '').strip().removeprefix('etp_rt=')
     mode = report['mode']
     if mode not in ('sample','inventory','smoke'):
@@ -222,6 +272,11 @@ def run(binary, report):
     if not pool:
         report.setdefault('gaps',[]).append('no_eligible_browse_rows')
     report['series'] = coverage(pool,'series')
+    by_id = {r['id']:r for r in pool}
+    if mode == 'inventory':
+        report['inventory']['eligible_summary'] = inventory_stats(pool if inventory else [])
+        if not report['inventory']['agrees_with_recent_total'] or report['inventory']['recent_ids_missing'] or len(inventory)!=len(ids(inventory)):
+            report.setdefault('gaps',[]).append('inventory_reconciliation')
     terms = [s.strip() for s in os.getenv('TITLES','SPY x FAMILY,One Piece,Attack on Titan').split(',') if s.strip()][:5]
     selected = []
     def search(term, kind, name):
@@ -231,6 +286,7 @@ def run(binary, report):
         code = 'Z' if kind=='series' else 'F'
         matches = re.findall(r'[\[|]'+code+':('+ID+r')(?=[|\]])',out)
         report[name] = dict(matches=len(set(matches)),empty='Nothing Found' in out)
+        report[name]['object_markers'] = {k:len(set(re.findall(r'[\[|]'+k+':('+ID+r')(?=[|\]])',out))) for k in ('Z','S','E','F','M')}
         return matches
     for i,term in enumerate(terms):
         matches = attempt(search,term,'series','series_search_'+str(i+1))
@@ -239,21 +295,34 @@ def run(binary, report):
             selected.append((exact or matches)[0])
     limit = max(1,len(terms))
     selected = list(dict.fromkeys(selected+[r['id'] for r in pool]))[:limit]
+    if mode == 'inventory':
+        candidates = [r['id'] for r in pool if re.search(r'\b(movies?|films?)\b',label(r) or '',re.I)]
+        selected += [sid for sid in candidates if sid not in selected][:2]
     report['samples'] = []
     for i,sid in enumerate(selected,1):
         seasons = attempt(raw,'seasons_'+str(i),'--show-raw',sid)
         sample = dict(series_id=sid,seasons=coverage(seasons,'season'),episode_samples=[])
+        sample['series_title'] = label(by_id.get(sid,{}))
+        batches = []
         report['samples'].append(sample)
         choices = [r for r in seasons if eligible(r)]
         if not choices:
             continue
+        sample['season_labels'] = [dict(id=r['id'],title=label(r)) for r in choices[:60]]
         special = next((r for r in choices[1:] if SPECIAL.search(str(r.get('title','')))),choices[-1])
-        for season in {r['id']:r for r in [choices[0],special]}.values():
+        targets = [choices[0],special]
+        if mode == 'inventory':
+            targets += [r for r in choices if SPECIAL.search(label(r) or '')][:3]
+        for season in {r['id']:r for r in targets}.values():
             eps = attempt(raw,'episodes_'+season['id'],'--season-raw',season['id'])
+            clean = [e for e in eps if eligible(e)]
+            batches.append(clean)
             count = metadata(season).get('episode_count')
             sample['episode_samples'].append(dict(season_id=season['id'],
                 advertised=count if type(count) is int else None,
-                observed=coverage([e for e in eps if eligible(e)],'episode')))
+                hints=episode_hints(clean), source_rows=len(eps),
+                observed=coverage(clean,'episode')))
+        compare_seasons(sample,batches)
     if not any(s['episode_samples'] for s in report['samples']):
         report.setdefault('gaps',[]).append('no_episode_samples')
     movies = attempt(recent,'movie_listing',1)
