@@ -312,10 +312,15 @@ def fetch(kind, parent, region):
             if str(e) != "transient" or attempt or kind == "series":
                 raise
             time.sleep(15)
-    if set(result["problems"]) - {"no_exportable_artwork", "duplicate_id"}:
-        raise src.Skip("invalid_records")
     if result["problems"]:
         REPORT["issues"][kind + "_" + parent] = dict(result["problems"])
+    if set(result["problems"]) - {"no_exportable_artwork", "duplicate_id"}:
+        raise src.Skip("invalid_records")
+    if kind == "series":
+        duplicates = result.get("duplicate_ids", [])
+        require(not result["problems"].get("duplicate_id") or duplicates,
+                "update_source_py_for_duplicate_tracking")
+        REPORT["duplicate_series_ids"] = duplicates
     return [pack(x) for x in result["rows"]]
 
 
@@ -377,6 +382,8 @@ def refresh(db, sid, region, old, deadline):
 
 
 def sync(db, reader=None):
+    REPORT["duplicate_series_ids"] = []
+    REPORT["issues"].pop("series_ROOT", None)
     st = state(db)
     require(st["ready"] == 1, "run_setup_first")
     now = int(time.time())
@@ -404,19 +411,27 @@ def sync(db, reader=None):
         >= 0.90 * sum(v["misses"] < 2 for v in prior.values()),
         "inventory_guard",
     )
-    require(not REPORT["issues"].get("series_ROOT"), "inventory_parse_guard")
+    warnings = REPORT["issues"].get("series_ROOT", {})
+    REPORT["inventory_warnings"] = warnings
+    duplicates = set(REPORT["duplicate_series_ids"])
+    # Even the first record of a duplicated ID may be wrong.
+    skip = duplicates | {x["id"] for x in rows if not x.get("title") or not x.get("artwork")}
+    REPORT["held_listings"] = len(skip)
+    REPORT["absence_tracking_paused"] = bool(warnings or skip)
+    require(len(seen - skip) >= 1900 and len(skip) <= 0.05 * len(seen),
+            "too_many_unusable_listings")
     changes = []
     for x in rows:
         sid = x["id"]
-        if not x.get("title") or not x.get("artwork"):
-            REPORT["issues"][sid] = "bad_listing"
+        if sid in skip:
+            REPORT["issues"][sid] = "ambiguous_duplicate" if sid in duplicates else "bad_listing"
             continue
         r = series(x, -2)
         p = prior.get(sid)
         if not p or p["fingerprint"] != r[5] or p["misses"] or p["blocked"] != r[-1]:
             changes.append(r)
     batches(db, "series", changes)
-    if now - st["last_scan"] > 20 * 3600:
+    if not REPORT["absence_tracking_paused"] and now - st["last_scan"] > 20 * 3600:
         ids = [i for i in prior if i not in seen]
         if ids:
             db(
@@ -435,6 +450,8 @@ def sync(db, reader=None):
         "SELECT id,checked,issue,due FROM cr_series WHERE blocked=0 AND misses=0 AND due<=CAST(? AS INTEGER) ORDER BY due,checked,id",
         (now,),
     )
+    eligible = seen - skip
+    queue = [item for item in queue if item["id"] in eligible]
     REPORT["queued"] = len(queue)
     consecutive = 0
     for item in queue[:180]:
@@ -494,6 +511,8 @@ def main():
     except Exception as e:
         REPORT["reason"] = type(e).__name__
         status = "failed"
+    if "series_ROOT" in REPORT["issues"]:
+        REPORT["inventory_warnings"] = REPORT["issues"]["series_ROOT"]
     REPORT.update(status=status, seconds=round(time.time() - started, 1))
     Path("production-report.json").write_text(json.dumps(REPORT, indent=2))
     lines = [
