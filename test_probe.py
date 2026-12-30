@@ -116,29 +116,46 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.report['parsing']['inventory']['rejected'],1)
         self.assertIn('inventory_rejected_rows',self.report['warnings'])
 
-    def test_fallback_pagination(self):
+    def test_reported_counts(self):
         original = self.fake
-        def pages(args,**kwargs):
+        rows = [dict(self.series,id=f'G{i:08}',season_count=2) for i in range(2129)]
+        def fake(args,**kwargs):
             result = original(args,**kwargs)
             if args[3]=='--new' and 'series' in args:
                 page = int(args[args.index('--page')+1])
-                Path(args[-1]).write_text(json.dumps(dict(total=3,items=[dict(self.series,id='ABC00000'+str(page))])))
+                self.assertIn(page,[1,2])
+                start = (page-1)*25
+                Path(args[-1]).write_text(json.dumps(dict(total=2053,items=rows[start:start+50])))
+            if args[3]=='--show-list-raw':
+                result.stdout = self.profile+'\n'.join(map(json.dumps,rows))
             return result
-        self.fake = pages
-        self.fault = 'Show List Request FAILED on page 2!'
+        self.fake = fake
         self.execute()
-        self.assertEqual(self.report['effective_inventory']['source'],'recent_pages')
-        self.assertEqual(self.report['effective_inventory']['unique'],3)
+        self.assertFalse(self.report.get('gaps'))
+        self.assertEqual(self.report['inventory']['delta_vs_recent'],76)
+        self.assertEqual(self.report['inventory']['recent_sample_unique'],75)
+        self.assertEqual(self.report['effective_inventory']['eligible_summary']['reported_season_sum'],4258)
+
+    def test_catalog_number(self):
+        self.fault='[E:G12345678] Episode 429\nDuration 429 seconds'
+        self.execute()
         self.assertFalse(self.report.get('gaps'))
 
-    def test_stalled_fallback(self):
-        original = self.fake
-        def pages(args,**kwargs):
-            result = original(args,**kwargs)
-            if args[3]=='--new' and 'series' in args:
-                Path(args[-1]).write_text(json.dumps(dict(total=3,items=[self.series])))
+    def test_http_status(self):
+        self.fault='HTTP/2 429'
+        with self.assertRaisesRegex(probe.Stop,'rate_limited'):
+            self.execute()
+        self.assertEqual(self.report['checks'][-1]['limit_signal'],'http_status_429')
+
+    def test_missing_sample_id(self):
+        self.fault=''
+        self.series['type']='series'
+        original=self.fake
+        def fake(args,**kwargs):
+            result=original(args,**kwargs)
+            if args[3]=='--show-list-raw':
+                result.stdout=self.profile+json.dumps(dict(self.series,id='XYZ123456'))
             return result
-        self.fake = pages
+        self.fake=fake
         self.execute()
-        self.assertIn('inventory_reconciliation',self.report['gaps'])
-        self.assertEqual(self.report['recent_fallback']['stop'],'no_progress')
+        self.assertIn('inventory_missing_sample_ids',self.report['gaps'])
