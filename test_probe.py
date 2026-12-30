@@ -89,3 +89,18 @@ class ProbeTests(unittest.TestCase):
     def test_exclusions(self):
         for name in ['Trailer','Live-action','Behind the Scenes','Music video','Concert']:
             self.assertFalse(probe.eligible({'title':name}))
+
+    def test_overlap(self):
+        s = {}
+        e = dict(id='EPS123456',versions=[dict(guid='SAME',media_guid='SHARED')])
+        probe.compare_seasons(s,[[e],[dict(e,id='EPS123457')]])
+        self.assertEqual(s['id_across_seasons']['shared'],0)
+        self.assertEqual(s['version_guid_across_seasons']['shared'],1)
+        self.assertEqual(s['media_guid_across_seasons']['shared'],1)
+
+    def test_movie_evidence(self):
+        row = dict(id='MOV123456',title='A Movie',duration_ms=4000000,season_count=2)
+        self.assertTrue(probe.episode_hints([row])[0]['long_form'])
+        self.assertEqual(probe.inventory_stats([row])['reported_season_sum'],2)
+        self.assertEqual(probe.inventory_stats([row])['title_hint_count'],1)
+        self.assertIsNone(probe.label(dict(title='private@example.com')))
