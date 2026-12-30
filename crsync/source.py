@@ -235,6 +235,7 @@ def normalize(r, kind, parent):
 def parse(out, kind, parent):
     rows = []
     seen = set()
+    duplicate_ids = set()
     hints = C.Counter()
     problems = C.Counter()
     for line in out.split("\n"):
@@ -247,6 +248,7 @@ def parse(out, kind, parent):
             r = json.loads(line)
             x = normalize(r, kind, parent)
             if x["id"] in seen:
+                duplicate_ids.add(x["id"])
                 raise Skip("duplicate_id")
             seen.add(x["id"])
             for m in (r, r.get(kind + "_metadata")):
@@ -267,7 +269,7 @@ def parse(out, kind, parent):
             problems["malformed_record"] += 1
     if not rows:
         raise Skip("empty_or_unparsed")
-    return dict(rows=rows, problems=problems, field_hints=hints)
+    return dict(rows=rows, problems=problems, field_hints=hints, duplicate_ids=sorted(duplicate_ids))
 
 
 def check_output(stdout, stderr, code):
