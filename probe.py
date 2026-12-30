@@ -173,7 +173,7 @@ class Stop(Exception):
 
 
 def run(binary, report):
-    report['probe_revision'] = 3
+    report['probe_revision'] = 4
     token = os.environ.pop('CR_ETP_RT', '').strip().removeprefix('etp_rt=')
     mode = report['mode']
     if mode not in ('sample','inventory','smoke'):
@@ -198,8 +198,19 @@ def run(binary, report):
             if p.returncode:
                 raise Stop(name+'_failed')
             return out
-        for pattern, error in [(r'\b429\b|too many requests','rate_limited'),
-                               (r'\b403 Forbidden|access denied|challenge-platform','access_denied'),
+        # Never treat a bare number in catalog output as an HTTP status.
+        log_lines = [line.strip() for line in msg.split('\n') if line.strip()
+                     and not re.search(r'\[[^\]]*\b(?:Z|S|E|F|M):[A-Za-z0-9_-]+',line)]
+        for line in log_lines:
+            if re.search(r'(?i)\btoo many requests\b|\brate limit(?:ed| exceeded)\b',line):
+                entry['limit_signal'] = 'explicit_limit_message'
+            elif re.search(r'(?i)\b(?:HTTP(?:/[\d.]+)?(?: error)?|status(?: code)?|response code|HTTPError)\s*[:= ]+429\b',line):
+                entry['limit_signal'] = 'http_status_429'
+            elif re.fullmatch(r'(?i)(?:\[error\]\s*)?429[.!]?',line):
+                entry['limit_signal'] = 'isolated_429_unconfirmed'
+            if entry.get('limit_signal'):
+                raise Stop(name+'_rate_limited' if entry['limit_signal']!='isolated_429_unconfirmed' else name+'_ambiguous_429')
+        for pattern, error in [(r'\b403 Forbidden|access denied|challenge-platform','access_denied'),
                                (r'USER: Anonymous|Anonymous Authentication','anonymous'),
                                (r'Authentication required|token refresh failed|token authentication failed|authentication CMS token failed|profile failed|no access token','auth_failed'),
                                (r'Show List Request FAILED on page (\d+)','partial_inventory')]:
@@ -290,38 +301,39 @@ def run(binary, report):
             recent_ids_missing=len(recent_ids-inv_ids),
             movie_listings=sum(r.get('type')=='movie_listing' for r in inventory),
             agrees_with_recent_total=len(inv_ids)==total)
-        pool = inventory or a+b
-        source = 'alphabetical'
-        complete = bool(inventory and len(inv_ids)==total and recent_ids <= inv_ids)
+        types = collections.Counter()
+        for row in inventory:
+            kind = row.get('type')
+            if kind in ('series','movie_listing','movie','episode','season','music_video','musicVideo','concert','artist'):
+                types[kind] += 1
+            else:
+                types['other' if kind else 'unspecified'] += 1
+        inv['types'] = types
+        inv['season_summary_before_filters'] = inventory_stats(inventory)
+        inv['recent_sample_unique'] = len(recent_ids)
+        inv['recent_total'] = total
+        inv['delta_vs_recent'] = len(inv_ids)-total if total is not None else None
+        issues = []
+        if not inventory:
+            issues.append('inventory_unavailable')
+        if recent_ids-inv_ids:
+            issues.append('inventory_missing_sample_ids')
         if len(inv_ids)!=len(inventory):
-            report.setdefault('warnings',[]).append('duplicate_inventory_ids')
-        if not complete and total and a and b and report['series_page_2']['total']==total:
-            # Independent enumeration. Never mix two feeds to manufacture a matching count.
-            recovered = {r['id']:r for r in a+b if r.get('type')=='series'}
-            diag = report['recent_fallback'] = dict(target=total,last_page=2)
-            for page in range(3,101):
-                if len(recovered)>=total:
-                    break
-                batch = attempt(recent,'series',page)
-                diag['last_page'] = page
-                if not batch or report['series_page_'+str(page)]['total']!=total:
-                    diag['stop']='empty_failed_or_changed_total'
-                    break
-                before = len(recovered)
-                recovered.update({r['id']:r for r in batch if r.get('type')=='series'})
-                if len(recovered)==before:
-                    diag['stop']='no_progress'
-                    break
-            diag.update(unique=len(recovered), alphabetical_only=len(inv_ids-set(recovered)))
-            if len(recovered)==total and inv_ids <= set(recovered):
-                complete = True
-                pool = list(recovered.values())
-                source = 'recent_pages'
-        if not complete:
-            report.setdefault('gaps',[]).append('inventory_reconciliation')
-            source = 'partial_alphabetical' if inventory else 'recent_sample'
-        report['effective_inventory'] = dict(source=source,unique=len(ids(pool)),reconciled=complete)
-        print('Inventory', source, len(ids(pool)), 'unique IDs, expected',total,flush=True)
+            issues.append('duplicate_inventory_ids')
+        if report.get('parsing',{}).get('inventory',{}).get('rejected'):
+            issues.append('inventory_rows_rejected')
+        if total is not None and total!=len(inv_ids):
+            report.setdefault('warnings',[]).append('different_feed_totals')
+            if len(inv_ids)<total:
+                issues.append('inventory_smaller_than_recent')
+        if issues:
+            report.setdefault('gaps',[]).extend(issues)
+        pool = inventory
+        report['effective_inventory'] = dict(source='alphabetical',unique=len(inv_ids),
+            checks_passed=not issues,full_coverage_verified=False)
+        print('Alphabetical IDs',len(inv_ids),'recent total',total,'types',dict(types),flush=True)
+        if not inventory:
+            return
     pool = list({r['id']:r for r in pool if eligible(r)}.values())
     if not pool:
         report.setdefault('gaps',[]).append('no_eligible_browse_rows')
