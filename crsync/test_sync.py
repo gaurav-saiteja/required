@@ -156,3 +156,41 @@ class Test(unittest.TestCase):
             rest.opener = Mock()
             s.bootstrap(rest)
             self.assertEqual(s.counts(d)["episodes"], 46572)
+
+class InventoryRegression(unittest.TestCase):
+    def exercise(self, duplicate, artwork):
+        s.REPORT["issues"] = {}
+        db = s.Local()
+        self.addCleanup(db.cx.close)
+        s.schema(db)
+        db("UPDATE cr_state SET ready=1")
+        records = [dict(id=f'G{i:08}',title='old',images={'poster_tall':[[dict(source='https://test.invalid/art.png')]]}) for i in range(1904)]
+        s.batches(db,'series',[s.series(x,9999999999) for x in records])
+        records.pop()
+        if duplicate:
+            records.append(dict(records[0], title="conflicting title"))
+        if artwork:
+            records[1]["images"]={"poster_tall":[[{"source":"https://test.invalid/poster?token=x"}]]}
+        records[2]["title"]="changed"
+        out='\n'.join(map(json.dumps,records))
+        with patch.dict(os.environ,CR_ETP_RT='test'),patch.object(s.src,'invoke',return_value=(out,'US')),patch.object(time,'sleep'):
+            self.assertEqual(s.sync(db),'synced_with_review')
+        self.assertEqual(db("select title from cr_series where id='G00000002'")[0]['title'],'changed')
+        self.assertEqual(db('select sum(misses) as n from cr_series')[0]['n'],0)
+        self.assertEqual(s.state(db)['last_scan'],0)
+        if duplicate:
+            self.assertEqual(s.REPORT['inventory_warnings']['duplicate_id'],1)
+            self.assertEqual(db("select issue from cr_series where id='G00000000'")[0]['issue'],'')
+            self.assertNotIn('conflicting title',db("select doc from cr_series where id='G00000000'")[0]['doc'])
+        if artwork:
+            self.assertEqual(s.REPORT['inventory_warnings']['no_exportable_artwork'],1)
+            self.assertIn('art.png',db("select doc from cr_series where id='G00000001'")[0]['doc'])
+
+    def test_duplicate(self):self.exercise(True,False)
+    def test_artwork(self):self.exercise(False,True)
+    def test_both(self):self.exercise(True,True)
+    def test_malformed_still_blocks(self):
+        s.REPORT["issues"] = {}
+        with patch.object(s.src,'invoke',return_value=('{"id":"G00000000"}\n{broken','US')),patch.object(time,'sleep'):
+            with self.assertRaisesRegex(Skip,'invalid_records'):
+                s.fetch('series','ROOT','US')
