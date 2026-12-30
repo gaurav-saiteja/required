@@ -1,22 +1,14 @@
-name: Crunchyroll catalog probe
+name: Final catalog dry run
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        type: choice
-        description: "Smoke checks the binary only. Sample and inventory require CR_ETP_RT."
-        options: [sample, inventory, smoke]
-        default: sample
-      titles:
-        description: "Preferred titles separated with commas (maximum 5)"
-        default: "SPY x FAMILY,One Piece,Attack on Titan"
+      resume:
+        description: "Optional previous dry-run ID, same private repository. Leave empty for a fresh run."
         type: string
-      movie:
-        description: "Movie search term"
-        default: "Dragon Ball"
-        type: string
+        default: ""
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: crunchyroll-probe
   cancel-in-progress: false
@@ -25,10 +17,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
+      RESUME: ${{ inputs.resume }}
       SHA: 3743b000ff6b4f4620faa61306c4cb5b4181a792d3fdeea92096d2356b47f996
     steps:
       - name: Set temporary paths
         run: |
+          echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          [[ -z "$RESUME" || "$RESUME" =~ ^[0-9]+$ ]] || exit 2
           echo "ARCHIVE=$RUNNER_TEMP/mdnx.7z" >> "$GITHUB_ENV"
           echo "WORK=$RUNNER_TEMP/mdnx-private" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,24 +53,215 @@ jobs:
           extractor=$(command -v 7z || command -v 7zz)
           "$extractor" x "$ARCHIVE" -o"$WORK" >/dev/null
           chmod 700 "$WORK/multi-downloader-nx-linux-x64-cli/aniDL"
-      - name: Run diagnostics
+      - name: Test collector and release before login
+        run: |
+          python3 -m unittest -q test_catalog.py > "$WORK/offline-tests.log"
+          cli="$WORK/multi-downloader-nx-linux-x64-cli/aniDL"
+          "$cli" --version
+          "$cli" --service crunchy --help > "$WORK/options"
+          for flag in token show-list-raw show-raw season-raw; do
+            grep -q -- "--$flag" "$WORK/options"
+          done
+      - name: Restore previous sanitized checkpoints
+        if: inputs.resume != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.resume }}
+          github-token: ${{ github.token }}
+          pattern: catalog-state-*
+          merge-multiple: true
+          path: ${{ env.WORK }}/state/0
+      - name: Authenticate and snapshot inventory
+        id: block0
+        if: env.COLLECT_STOP != 'yes'
         env:
-          MODE: ${{ inputs.mode }}
-          TITLES: ${{ inputs.titles }}
-          MOVIE: ${{ inputs.movie }}
           HIT: ${{ steps.restore.outputs.cache-hit }}
-          CR_ETP_RT: ${{ inputs.mode != 'smoke' && secrets.CR_ETP_RT || '' }}
+          CR_ETP_RT: ${{ secrets.CR_ETP_RT }}
         run: |
           umask 077
-          HOME="$WORK" python3 probe.py "$WORK/multi-downloader-nx-linux-x64-cli/aniDL"
-      - name: Remove session and temporary files
-        if: always()
-        run: rm -rf -- "$WORK"
-      - name: Upload diagnostic report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          HOME="$WORK" python3 catalog.py 0
+      - name: Persist recovery block 0
+        if: always() && steps.block0.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: catalog-probe-${{ github.run_id }}-${{ github.run_attempt }}
-          path: report.json
-          retention-days: 3
-          if-no-files-found: warn
+          name: catalog-state-${{ github.run_attempt }}-0
+          path: ${{ env.WORK }}/state/0/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 1
+        id: block1
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 1
+      - name: Persist recovery block 1
+        if: always() && steps.block1.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-1
+          path: ${{ env.WORK }}/state/1/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 2
+        id: block2
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 2
+      - name: Persist recovery block 2
+        if: always() && steps.block2.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-2
+          path: ${{ env.WORK }}/state/2/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 3
+        id: block3
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 3
+      - name: Persist recovery block 3
+        if: always() && steps.block3.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-3
+          path: ${{ env.WORK }}/state/3/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 4
+        id: block4
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 4
+      - name: Persist recovery block 4
+        if: always() && steps.block4.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-4
+          path: ${{ env.WORK }}/state/4/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 5
+        id: block5
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 5
+      - name: Persist recovery block 5
+        if: always() && steps.block5.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-5
+          path: ${{ env.WORK }}/state/5/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 6
+        id: block6
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 6
+      - name: Persist recovery block 6
+        if: always() && steps.block6.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-6
+          path: ${{ env.WORK }}/state/6/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 7
+        id: block7
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 7
+      - name: Persist recovery block 7
+        if: always() && steps.block7.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-7
+          path: ${{ env.WORK }}/state/7/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 8
+        id: block8
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 8
+      - name: Persist recovery block 8
+        if: always() && steps.block8.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-8
+          path: ${{ env.WORK }}/state/8/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 9
+        id: block9
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 9
+      - name: Persist recovery block 9
+        if: always() && steps.block9.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-9
+          path: ${{ env.WORK }}/state/9/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect metadata block 10
+        id: block10
+        if: env.COLLECT_STOP != 'yes'
+        run: |
+          umask 077
+          HOME="$WORK" python3 catalog.py 10
+      - name: Persist recovery block 10
+        if: always() && steps.block10.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-state-${{ github.run_attempt }}-10
+          path: ${{ env.WORK }}/state/10/*.json.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Validate and export local files
+        if: always() && steps.block0.outcome == 'success'
+        run: python3 catalog.py export
+      - name: Upload small standalone report
+        if: always() && steps.block0.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.WORK }}/export/report.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload normalized export and report
+        if: always() && steps.block0.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: catalog-dry-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.WORK }}/export/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+      - name: Remove the temporary session
+        if: always()
+        run: |
+          if [[ -n "${WORK:-}" && "$WORK" == "$RUNNER_TEMP/mdnx-private" ]]; then
+            rm -rf -- "$WORK"
+          fi
