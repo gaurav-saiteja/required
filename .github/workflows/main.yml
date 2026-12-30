@@ -1,4 +1,4 @@
-name: catalog
+name: Crunchyroll catalog probe
 on:
   workflow_dispatch:
     inputs:
