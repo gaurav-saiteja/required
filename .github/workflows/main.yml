@@ -1,0 +1,81 @@
+name: catalog
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: "Smoke checks the binary only. Sample and inventory require CR_ETP_RT."
+        options: [sample, inventory, smoke]
+        default: sample
+      titles:
+        description: "Preferred titles separated with commas (maximum 5)"
+        default: "SPY x FAMILY,One Piece,Attack on Titan"
+        type: string
+      movie:
+        description: "Movie search term"
+        default: "Dragon Ball"
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: crunchyroll-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SHA: 3743b000ff6b4f4620faa61306c4cb5b4181a792d3fdeea92096d2356b47f996
+    steps:
+      - name: Set temporary paths
+        run: |
+          echo "ARCHIVE=$RUNNER_TEMP/mdnx.7z" >> "$GITHUB_ENV"
+          echo "WORK=$RUNNER_TEMP/mdnx-private" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore pristine release
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.ARCHIVE }}
+          key: mdnx-linux-x64-${{ env.SHA }}
+      - name: Fetch on miss and verify on every run
+        run: |
+          if [[ ! -f "$ARCHIVE" ]]; then
+            curl -fsSL --retry 3 --max-time 180 https://github.com/anidl/multi-downloader-nx/releases/download/v5.8.8/multi-downloader-nx-linux-x64-cli.7z -o "$ARCHIVE"
+          fi
+          echo "$SHA  $ARCHIVE" | sha256sum -c -
+      - name: Save before authentication
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ env.ARCHIVE }}
+          key: mdnx-linux-x64-${{ env.SHA }}
+      - name: Extract into isolated directory
+        run: |
+          mkdir -m 700 "$WORK"
+          extractor=$(command -v 7z || command -v 7zz)
+          "$extractor" x "$ARCHIVE" -o"$WORK" >/dev/null
+          chmod 700 "$WORK/multi-downloader-nx-linux-x64-cli/aniDL"
+      - name: Run diagnostics
+        env:
+          MODE: ${{ inputs.mode }}
+          TITLES: ${{ inputs.titles }}
+          MOVIE: ${{ inputs.movie }}
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+          CR_ETP_RT: ${{ inputs.mode != 'smoke' && secrets.CR_ETP_RT || '' }}
+        run: |
+          umask 077
+          HOME="$WORK" python3 probe.py "$WORK/multi-downloader-nx-linux-x64-cli/aniDL"
+      - name: Remove session and temporary files
+        if: always()
+        run: rm -rf -- "$WORK"
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report.json
+          retention-days: 3
+          if-no-files-found: warn
