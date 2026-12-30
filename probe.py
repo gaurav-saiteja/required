@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-ID = r"[A-Z0-9]{9,32}"
+ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 FIELDS = """id title slug slug_title description images categories keywords genres
 maturity_ratings content_descriptors season_count episode_count audio_locales
@@ -23,22 +23,37 @@ SPECIAL = re.compile(r'\b(OVA|OAD|ONA|special|recap|movie|film|prologue|bonus)\b
 
 
 def valid(row):
-    return isinstance(row, dict) and bool(re.fullmatch(ID, str(row.get('id', ''))))
+    return isinstance(row, dict) and bool(isinstance(row.get('id'),str) and re.fullmatch(ID, row['id']))
 
 
-def parse_lines(out):
-    rows, bad = [], 0
-    for line in out.splitlines():
-        if not line.lstrip().startswith('{'):
+def parse_lines(out, stats=None):
+    # JSON.stringify emits literal Unicode line separators inside strings.
+    # splitlines() tears those records apart. Only LF is a transport delimiter.
+    rows = []
+    info = collections.Counter()
+    for line in out.split('\n'):
+        line = line.strip().lstrip('\ufeff')
+        start = line.find('{')
+        if start < 0:
+            continue
+        if start and not re.fullmatch(r'(?:\[[^\]]{1,40}\]\s*)+', line[:start]):
+            info['unrecognized_prefix'] += 1
             continue
         try:
-            obj = json.loads(line)
-            if valid(obj):
-                rows.append(obj)
-            else:
-                bad += 1
+            obj = json.loads(line[start:])
         except ValueError:
-            bad += 1
+            info['malformed_json'] += 1
+            continue
+        if not obj.get('id'):
+            info['missing_id'] += 1
+        elif not valid(obj):
+            info['invalid_id'] += 1
+        else:
+            rows.append(obj)
+    bad = sum(info.values())
+    if stats is not None:
+        stats.update(accepted=len(rows), rejected=bad, reasons=dict(info),
+                     unicode_breaks=sum(out.count(x) for x in ('\u0085','\u2028','\u2029')))
     return rows, bad
 
 
@@ -158,7 +173,7 @@ class Stop(Exception):
 
 
 def run(binary, report):
-    report['probe_revision'] = 2
+    report['probe_revision'] = 3
     token = os.environ.pop('CR_ETP_RT', '').strip().removeprefix('etp_rt=')
     mode = report['mode']
     if mode not in ('sample','inventory','smoke'):
@@ -177,7 +192,7 @@ def run(binary, report):
         entry['seconds'] = round(time.monotonic()-start,2)
         entry['exit'] = p.returncode
         out = ANSI.sub('', p.stdout)
-        msg = '\n'.join(line for line in (out+'\n'+ANSI.sub('',p.stderr)).splitlines()
+        msg = '\n'.join(line for line in (out+'\n'+ANSI.sub('',p.stderr)).split('\n')
                         if not line.lstrip().startswith(('{','"', '[' + '{')))
         if name in ('help','version'):
             if p.returncode:
@@ -241,8 +256,14 @@ def run(binary, report):
         return rows
 
     def raw(name, *args):
-        rows, bad = parse_lines(cli(name,*args,timeout=1800 if name=='inventory' else 120))
-        if bad or not rows:
+        out = cli(name,*args,timeout=1800 if name=='inventory' else 120)
+        stats = report.setdefault('parsing',{}).setdefault(name,{})
+        rows, bad = parse_lines(out,stats)
+        if name=='inventory':
+            print('Inventory parsing',stats,flush=True)
+        if bad:
+            report.setdefault('warnings' if name=='inventory' else 'gaps',[]).append(name+'_rejected_rows')
+        if not rows:
             raise Stop(name+'_empty_or_invalid_json')
         return rows
 
@@ -253,7 +274,7 @@ def run(binary, report):
             if not str(exc).endswith(('_missing_json','_unexpected_shape','_unexpected_id',
                                        '_empty_or_invalid_json','_command_failed','_partial_inventory')):
                 raise
-            report.setdefault('gaps',[]).append(str(exc))
+            report.setdefault('warnings' if str(exc).startswith('inventory_') else 'gaps',[]).append(str(exc))
             return []
 
     a,b = attempt(recent,'series',1),attempt(recent,'series',2)
@@ -262,21 +283,52 @@ def run(binary, report):
     pool = a+b
     if mode == 'inventory':
         inventory = attempt(raw,'inventory','--show-list-raw')
-        pool = inventory
-        report['inventory'] = dict(rows=len(pool),unique=len(ids(pool)),
-            recent_ids_missing=len(ids(a+b)-ids(pool)),
-            movie_listings=sum(r.get('type')=='movie_listing' for r in pool),
-            agrees_with_recent_total=len(ids(pool))==report.get('series_page_1',{}).get('total'))
+        total = report.get('series_page_1',{}).get('total')
+        recent_ids = ids(a+b)
+        inv_ids = ids(inventory)
+        inv = report['inventory'] = dict(rows=len(inventory),unique=len(inv_ids),
+            recent_ids_missing=len(recent_ids-inv_ids),
+            movie_listings=sum(r.get('type')=='movie_listing' for r in inventory),
+            agrees_with_recent_total=len(inv_ids)==total)
         pool = inventory or a+b
+        source = 'alphabetical'
+        complete = bool(inventory and len(inv_ids)==total and recent_ids <= inv_ids)
+        if len(inv_ids)!=len(inventory):
+            report.setdefault('warnings',[]).append('duplicate_inventory_ids')
+        if not complete and total and a and b and report['series_page_2']['total']==total:
+            # Independent enumeration. Never mix two feeds to manufacture a matching count.
+            recovered = {r['id']:r for r in a+b if r.get('type')=='series'}
+            diag = report['recent_fallback'] = dict(target=total,last_page=2)
+            for page in range(3,101):
+                if len(recovered)>=total:
+                    break
+                batch = attempt(recent,'series',page)
+                diag['last_page'] = page
+                if not batch or report['series_page_'+str(page)]['total']!=total:
+                    diag['stop']='empty_failed_or_changed_total'
+                    break
+                before = len(recovered)
+                recovered.update({r['id']:r for r in batch if r.get('type')=='series'})
+                if len(recovered)==before:
+                    diag['stop']='no_progress'
+                    break
+            diag.update(unique=len(recovered), alphabetical_only=len(inv_ids-set(recovered)))
+            if len(recovered)==total and inv_ids <= set(recovered):
+                complete = True
+                pool = list(recovered.values())
+                source = 'recent_pages'
+        if not complete:
+            report.setdefault('gaps',[]).append('inventory_reconciliation')
+            source = 'partial_alphabetical' if inventory else 'recent_sample'
+        report['effective_inventory'] = dict(source=source,unique=len(ids(pool)),reconciled=complete)
+        print('Inventory', source, len(ids(pool)), 'unique IDs, expected',total,flush=True)
     pool = list({r['id']:r for r in pool if eligible(r)}.values())
     if not pool:
         report.setdefault('gaps',[]).append('no_eligible_browse_rows')
     report['series'] = coverage(pool,'series')
     by_id = {r['id']:r for r in pool}
     if mode == 'inventory':
-        report['inventory']['eligible_summary'] = inventory_stats(pool if inventory else [])
-        if not report['inventory']['agrees_with_recent_total'] or report['inventory']['recent_ids_missing'] or len(inventory)!=len(ids(inventory)):
-            report.setdefault('gaps',[]).append('inventory_reconciliation')
+        report['effective_inventory']['eligible_summary'] = inventory_stats(pool)
     terms = [s.strip() for s in os.getenv('TITLES','SPY x FAMILY,One Piece,Attack on Titan').split(',') if s.strip()][:5]
     selected = []
     def search(term, kind, name):
@@ -352,8 +404,14 @@ def main():
     summary = ['## Catalog diagnostics','',f"Result **{report['status']}**",
                f"Cache hit **{report['cache_hit']}**",f"CMS country **{report.get('country','unknown')}**",
                '', '| Check | Seconds | Exit |','|---|---:|---:|']
+    for key in ('warnings','gaps','effective_inventory'):
+        if key in report:
+            print(key, {k:v for k,v in report[key].items() if k!='eligible_summary'} if key=='effective_inventory' else report[key])
     for step in report['checks']:
         summary.append(f"| {step['check']} | {step.get('seconds','-')} | {step.get('exit','-')} |")
+    for key in ('warnings','gaps'):
+        if report.get(key):
+            summary.extend(['',key.upper(),', '.join(report[key])])
     if os.getenv('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as file:
             print('\n'.join(summary),file=file)
