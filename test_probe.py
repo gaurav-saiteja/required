@@ -70,7 +70,7 @@ class ProbeTests(unittest.TestCase):
     def test_partial(self):
         self.fault = 'Show List Request FAILED on page 2!'
         self.execute()
-        self.assertIn('inventory_partial_inventory',self.report['gaps'])
+        self.assertIn('inventory_partial_inventory',self.report['warnings'])
         self.assertEqual(self.report['inventory']['rows'],0)
 
     def test_anonymous(self):
@@ -104,3 +104,41 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(probe.inventory_stats([row])['reported_season_sum'],2)
         self.assertEqual(probe.inventory_stats([row])['title_hint_count'],1)
         self.assertIsNone(probe.label(dict(title='private@example.com')))
+
+    def test_unicode(self):
+        obj = dict(self.series,title='a\u2028b\u2029c\u0085d')
+        self.assertEqual(probe.parse_lines(json.dumps(obj,ensure_ascii=False)),([obj],0))
+
+    def test_one_bad_record_does_not_erase_inventory(self):
+        self.fault = '{bad'
+        self.execute()
+        self.assertEqual(self.report['inventory']['unique'],1)
+        self.assertEqual(self.report['parsing']['inventory']['rejected'],1)
+        self.assertIn('inventory_rejected_rows',self.report['warnings'])
+
+    def test_fallback_pagination(self):
+        original = self.fake
+        def pages(args,**kwargs):
+            result = original(args,**kwargs)
+            if args[3]=='--new' and 'series' in args:
+                page = int(args[args.index('--page')+1])
+                Path(args[-1]).write_text(json.dumps(dict(total=3,items=[dict(self.series,id='ABC00000'+str(page))])))
+            return result
+        self.fake = pages
+        self.fault = 'Show List Request FAILED on page 2!'
+        self.execute()
+        self.assertEqual(self.report['effective_inventory']['source'],'recent_pages')
+        self.assertEqual(self.report['effective_inventory']['unique'],3)
+        self.assertFalse(self.report.get('gaps'))
+
+    def test_stalled_fallback(self):
+        original = self.fake
+        def pages(args,**kwargs):
+            result = original(args,**kwargs)
+            if args[3]=='--new' and 'series' in args:
+                Path(args[-1]).write_text(json.dumps(dict(total=3,items=[self.series])))
+            return result
+        self.fake = pages
+        self.execute()
+        self.assertIn('inventory_reconciliation',self.report['gaps'])
+        self.assertEqual(self.report['recent_fallback']['stop'],'no_progress')
