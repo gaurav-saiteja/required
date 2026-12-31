@@ -6,7 +6,7 @@ from collections import Counter
 import source as src
 
 BASE = Path(__file__).resolve().parent
-SEED = "716b52acb53e5c9f914c7a179fe2771301d04a3e04639323672e0f36fede6a44"
+SEED = "4ea7b87282ab224bd1fdb5aa944aff52032890fd94ce10a1da106d0474c27101"
 DAY = 86400
 REPORT = {"issues": {}, "updates": Counter()}
 BLOCK = {"GXYZ123", "G24H1VVJQ", "G6XJHE8GZ", "G6190VXEY", "G68VDQ776", "GZJH3DXQD"}
@@ -113,7 +113,7 @@ class Local:
 def state(db):
     data = db("SELECT * FROM cr_state WHERE id=1")
     require(
-        data and data[0]["version"] == 1 and data[0]["region"] == "US", "wrong_database"
+        data and data[0]["version"] in (1, 2) and data[0]["region"] == "US", "wrong_database"
     )
     return data[0]
 
@@ -134,6 +134,64 @@ def schema(db):
             db(sql)
     db("INSERT OR IGNORE INTO cr_state(id,version,region) VALUES(1,1,'US')")
     return state(db)
+
+
+def purge_ratings(db):
+    """Clean legacy documents once. Never touch queue state or availability."""
+    st = state(db)
+    require(st["ready"] == 1, "run_setup_first")
+    if st["version"] == 2:
+        return "already_cleaned"
+    # Only top-level audience fields were accepted in v1. The rating inside
+    # extended_maturity_rating is an age classification and must survive.
+    removed = saved = 0
+    for table in ("cr_series", "cr_seasons"):
+        detail = table == "cr_seasons"
+        predicate = "json_type(doc,'$.rating') IS NOT NULL"
+        if detail:
+            predicate += """ OR EXISTS (SELECT 1 FROM json_each(episodes) AS e
+                             WHERE json_type(e.value,'$.rating') IS NOT NULL)"""
+        cols = "id,doc,fingerprint" + (",episodes" if detail else "")
+        cursor = ""
+        while True:
+            rows = db(f"SELECT {cols} FROM {table} WHERE id>? AND ({predicate}) "
+                      f"ORDER BY id LIMIT {1 if detail else 60}", (cursor,))
+            if not rows:
+                break
+            updates = []
+            for row in rows:
+                cursor = row["id"]
+                doc = json.loads(row["doc"])
+                doc.pop("rating", None)
+                new = js(doc)
+                old = row["doc"]
+                text = new
+                ep = None
+                if detail:
+                    arr = json.loads(row["episodes"])
+                    for entry in arr:
+                        entry.pop("rating", None)
+                    ep = js(arr)
+                    text += "\n" + ep
+                    old += "\n" + row["episodes"]
+                saved += len(old.encode()) - len(text.encode())
+                updates.append([cursor, row["fingerprint"], new, sha(text), ep])
+            extra = ",episodes=json_extract(p.value,'$[4]')" if detail else ""
+            db(f"""UPDATE {table} AS target
+                    SET doc=json_extract(p.value,'$[2]'),
+                        fingerprint=json_extract(p.value,'$[3]'){extra}
+                    FROM json_each(?) AS p
+                    WHERE target.id=json_extract(p.value,'$[0]')
+                      AND target.fingerprint=json_extract(p.value,'$[1]')""",
+               (js(updates),))
+            removed += len(rows)
+            if len(rows) < (1 if detail else 60):
+                break
+        remaining = db(f"SELECT count(*) AS n FROM {table} WHERE {predicate}")[0]["n"]
+        require(remaining == 0, "rating_cleanup_incomplete")
+    db("UPDATE cr_state SET version=2 WHERE id=1 AND version=1")
+    REPORT.update(cleaned_rows=removed, logical_bytes_removed=saved, remaining_rating_rows=0)
+    return "ratings_removed"
 
 
 def sig(x):
@@ -272,7 +330,7 @@ def bootstrap(db):
             v["id"]: v["fingerprint"] for v in db(f"SELECT id,fingerprint FROM cr_{k}")
         }
         require(expected[k] == got, "seed_key_mismatch")
-    db("UPDATE cr_state SET ready=1 WHERE id=1")
+    db("UPDATE cr_state SET ready=1,version=2 WHERE id=1")
     return "initialized"
 
 
@@ -388,6 +446,8 @@ def sync(db, reader=None):
     require(st["ready"] == 1, "run_setup_first")
     now = int(time.time())
     deadline = int(os.getenv("START_EPOCH", now)) + 330 * 60
+    if st["version"] == 1:
+        purge_ratings(db)
     if reader is None:
         token = os.environ.pop("CR_ETP_RT", "").strip().removeprefix("etp_rt=")
         require(
@@ -493,6 +553,8 @@ def main():
         mode = sys.argv[1]
         if mode == "setup":
             status = bootstrap(db)
+        elif mode == "remove_ratings":
+            status = purge_ratings(db)
         elif mode == "sync":
             status = sync(db)
         elif mode == "verify":
