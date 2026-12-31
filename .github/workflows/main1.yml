@@ -4,8 +4,8 @@ on:
     inputs:
       mode:
         type: choice
-        description: "Setup seeds your dedicated US D1 once. Verify is read-only."
-        options: [setup, sync, verify]
+        description: "Use remove_ratings for the one-time D1 cleanup."
+        options: [setup, sync, verify, remove_ratings]
         default: setup
   schedule:
     - cron: '47 21 * * *'
