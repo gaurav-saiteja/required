@@ -17,7 +17,7 @@ duration_ms series_launch_year release_year season_count episode_count episode_a
 premium_available_date free_available_date availability_notes is_mature is_subbed is_dubbed
 is_simulcast is_premium_only is_clip is_special is_movie is_offline_available audio_locale
 original_audio_locale audio_locales subtitle_locales tenant_categories season_tags maturity_ratings extended_maturity_rating
-content_descriptors categories genres keywords tags rating""".split()
+content_descriptors categories genres keywords tags""".split()
 VERSION = "guid id media_guid audio_locale original is_premium_only subtitle_locales season_guid".split()
 EXCLUDE = re.compile(
     r"\b(music videos?|concerts?|live[ -]action|trailers?|behind[ -]the[ -]scenes|promo(?:tional)? videos?)\b",
@@ -90,12 +90,10 @@ def safe(x, depth=0):
                 "label",
                 "value",
                 "type",
-                "average",
                 "total",
                 "count",
                 "total_count",
                 "rating",
-                "stars",
                 "display_name",
                 "localization",
                 "category",
@@ -108,9 +106,8 @@ def safe(x, depth=0):
                 "display_value",
                 "description_short",
                 "unit",
-                "rating_count",
             )
-            or re.fullmatch(r"[1-5](?:s|_star)?", k)
+
         }
     return x if type(x) in (int, float, bool) else None
 
@@ -255,7 +252,7 @@ def parse(out, kind, parent):
                 if isinstance(m, dict):
                     for k in m:
                         if re.fullmatch("[a-zA-Z_0-9-]{1,48}", k) and re.search(
-                            "categor|genre|tag|image|keyword|poster|banner|rating",
+                            "categor|genre|tag|image|keyword|poster|banner",
                             k,
                             re.I,
                         ):
